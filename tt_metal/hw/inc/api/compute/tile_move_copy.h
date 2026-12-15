@@ -32,10 +32,11 @@ namespace ckernel {
  * SrcB sets unpacker 1 back. Eltwise-unary / SFPU kernels use this same init:
  * compute_kernel_hw_startup(icb, ocb) once, then copy_init(icb).
  *
- * Numerics: the copy preserves bf16 -0.0 and denormal inputs (it keeps the Src zero-substitution flag
- * disabled), so sign-sensitive SFPU ops such as signbit / copysign read the exact value back out of DST.
- * Matmul and eltwise-binary re-establish the format-driven default themselves, so this preservation never
- * leaks into them.
+ * Numerics: with a 16-bit dest the copy preserves bf16 -0.0 and denormal inputs (it keeps the Src
+ * zero-substitution flag disabled), so sign-sensitive SFPU ops such as signbit / copysign read the exact
+ * value back out of DST. With a 32-bit dest the datacopy is an ELWADD, which preserves neither, and holding
+ * the flag would add 2^-127 into the result, so that case takes the format-driven default. Matmul and
+ * eltwise-binary re-establish the default themselves, so this preservation never leaks into them.
  *
  * transpose_within_16x16_face must be 0 when the CB is unpacked to DST (32-bit data with UnpackToDestEn);
  * use transpose_init for a 32-bit transpose. Within-face transpose also needs 16-row faces.
@@ -71,7 +72,12 @@ ALWI void copy_init(
     // datums (drop-in for the eltwise-unary short init and the plain-copy path), but flush fp8
     // (e4m3/e5m2) whose zero widens to a nonzero SrcA residual and must read back as 0. MATH-only
     // config: records no format-reconfig diff, so single-SrcA reconfig tracking is unchanged. Not on Quasar.
-    MATH((ckernel::math::_configure_copy_zero_flag_state_(get_operand_dst_format(cbid))));
+    // A 32-bit dest copies via ELWADD against a zeroed SrcB, which the held flag reads as 2^-127.
+    if constexpr (is_fp32_dest_acc_en) {
+        MATH((ckernel::math::_configure_default_zero_flag_state_()));
+    } else {
+        MATH((ckernel::math::_configure_copy_zero_flag_state_(get_operand_dst_format(cbid))));
+    }
 #else
     MATH((llk_math_eltwise_unary_datacopy_init<
           DataCopyType::A2D,
